@@ -1,6 +1,6 @@
-import {Editor, MarkdownView, Notice, Plugin} from 'obsidian';
+import {Editor, MarkdownView, Notice, Plugin, WorkspaceLeaf} from 'obsidian';
 import {ChatView, VIEW_TYPE_CHAT} from './chat-view';
-import {buildInlineContinuationPrompt, buildSelectionContinuationPrompt, type FileContext} from './prompt-builder';
+import {buildInlineContinuationPrompt, buildSelectionContinuationPrompt, type FileContext, type FileTaskIntent} from './prompt-builder';
 import {DEFAULT_SETTINGS, LLMPluginSettings, LLMSettingTab} from './settings';
 
 export default class LLMPlugin extends Plugin {
@@ -65,6 +65,7 @@ export default class LLMPlugin extends Plugin {
 				const prompt = buildInlineContinuationPrompt(beforeCursor.slice(-3000));
 				await this.runPromptInChat(prompt, {
 					displayText: 'LLM 内联续写',
+					taskIntentOverride: 'note-append',
 					onResult: (result) => {
 						editor.replaceRange(`\n\n${result}`, cursor);
 					},
@@ -107,11 +108,13 @@ export default class LLMPlugin extends Plugin {
 							const prompt = buildSelectionContinuationPrompt(
 								selection,
 								selectionStart.line + 1,
-								selectionEnd.line + 1
+								selectionEnd.line + 1,
+								fileCtx
 							);
 							await this.runPromptInChat(prompt, {
 								displayText: this.buildSelectionContinuationDisplay(selection),
 								fileCtxOverride: fileCtx,
+								taskIntentOverride: 'note-append',
 							});
 						});
 				});
@@ -131,7 +134,7 @@ export default class LLMPlugin extends Plugin {
 
 	private async runPromptInChat(
 		text: string,
-		options: {displayText?: string; fileCtxOverride?: FileContext | null; onResult?: (result: string) => void} = {}
+		options: {displayText?: string; fileCtxOverride?: FileContext | null; onResult?: (result: string) => void; taskIntentOverride?: FileTaskIntent} = {}
 	): Promise<void> {
 		await this.activateChatView();
 		const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_CHAT)[0];
@@ -143,6 +146,7 @@ export default class LLMPlugin extends Plugin {
 		await (leaf.view as ChatView).sendTextAsUser(text, options.onResult, {
 			displayText: options.displayText,
 			fileCtxOverride: options.fileCtxOverride,
+			taskIntentOverride: options.taskIntentOverride,
 		});
 	}
 
@@ -162,20 +166,33 @@ export default class LLMPlugin extends Plugin {
 		return {path: activeView.file.path, content: editor.getValue()};
 	}
 
-	private async activateChatView(): Promise<void> {
+	private getActiveMarkdownLeaf(): WorkspaceLeaf | null {
+		const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (!activeView) {
+			return null;
+		}
+
+		return this.app.workspace.getLeavesOfType('markdown').find((leaf) => leaf.view === activeView) ?? null;
+	}
+
+	private async activateChatView(): Promise<ChatView | null> {
+		const sourceLeaf = this.getActiveMarkdownLeaf();
 		const existingLeaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_CHAT)[0];
 		if (existingLeaf) {
+			(existingLeaf.view as ChatView).rememberMarkdownLeaf(sourceLeaf);
 			this.app.workspace.revealLeaf(existingLeaf);
-			return;
+			return existingLeaf.view as ChatView;
 		}
 
 		const leaf = this.app.workspace.getRightLeaf(false);
 		if (!leaf) {
-			return;
+			return null;
 		}
 
 		await leaf.setViewState({type: VIEW_TYPE_CHAT, active: true});
+		(leaf.view as ChatView).rememberMarkdownLeaf(sourceLeaf);
 		this.app.workspace.revealLeaf(leaf);
+		return leaf.view as ChatView;
 	}
 
 	private async quoteSelectionInChat(selection: string, editor: Editor): Promise<void> {

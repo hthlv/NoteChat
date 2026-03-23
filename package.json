@@ -1,6 +1,6 @@
 {
 	"name": "notechat",
-	"version": "0.0.1",
+	"version": "0.0.2",
 	"description": "NoteChat for Obsidian (https://obsidian.md)",
 	"main": "main.js",
 	"type": "module",

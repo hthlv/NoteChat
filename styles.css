@@ -273,6 +273,20 @@
 	cursor: text;
 }
 
+.llm-message-user .llm-selectable::selection,
+.llm-message-user .llm-selectable *::selection {
+	background-color: color-mix(in srgb, var(--text-on-accent) 32%, transparent);
+	color: var(--text-on-accent);
+}
+
+.llm-message-assistant .llm-selectable::selection,
+.llm-message-assistant .llm-selectable *::selection,
+.llm-file-preview-content::selection,
+.llm-file-preview-content *::selection {
+	background-color: color-mix(in srgb, var(--interactive-accent) 35%, transparent);
+	color: var(--text-normal);
+}
+
 .llm-inline-edit {
 	width: 100%;
 	resize: vertical;

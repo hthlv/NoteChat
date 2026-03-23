@@ -9,6 +9,7 @@ export interface LLMPluginSettings {
 	temperature: number;
 	systemPrompt: string;
 	streamOutput: boolean;
+	autoAttachCurrentFile: boolean;
 }
 
 export const DEFAULT_SETTINGS: LLMPluginSettings = {
@@ -26,6 +27,7 @@ export const DEFAULT_SETTINGS: LLMPluginSettings = {
 		'修改笔记时只改用户要求的部分，不擅自重复整篇原文或扩写无关内容。',
 	].join('\n'),
 	streamOutput: true,
+	autoAttachCurrentFile: true,
 };
 
 export class LLMSettingTab extends PluginSettingTab {
@@ -109,6 +111,16 @@ export class LLMSettingTab extends PluginSettingTab {
 				.setValue(this.plugin.settings.streamOutput)
 				.onChange(async (value) => {
 					this.plugin.settings.streamOutput = value;
+					await this.plugin.saveSettings();
+				}));
+
+		new Setting(containerEl)
+			.setName('自动附加当前文件')
+			.setDesc('发送消息时默认附加当前打开的笔记内容，便于直接结合上下文生成和修改')
+			.addToggle((toggle) => toggle
+				.setValue(this.plugin.settings.autoAttachCurrentFile)
+				.onChange(async (value) => {
+					this.plugin.settings.autoAttachCurrentFile = value;
 					await this.plugin.saveSettings();
 				}));
 

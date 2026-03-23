@@ -15,9 +15,12 @@ import {
 	type SanitizedSection,
 } from './markdown-tools';
 import type LLMPlugin from './main';
-import {buildFileContextSystemPrompt, buildSelectionQuoteDisplay, buildSelectionQuoteLabel, buildSelectionQuotePrompt, buildSelectionTargetedEditPrompt, detectFileTaskIntent, type FileContext} from './prompt-builder';
+import {buildFileContextSystemPrompt, buildSelectionQuoteDisplay, buildSelectionQuoteLabel, buildSelectionQuotePrompt, buildSelectionTargetedEditPrompt, detectFileTaskIntent, type FileContext, type FileTaskIntent} from './prompt-builder';
 
 export const VIEW_TYPE_CHAT = 'llm-chat-view';
+
+const STREAM_RENDER_INTERVAL_MS = 160;
+const STREAM_PREVIEW_CHAR_LIMIT = 12000;
 
 interface ChatMessage extends Message {
 	displayContent?: string;
@@ -27,6 +30,7 @@ interface ChatMessage extends Message {
 interface SendUserMessageOptions {
 	displayText?: string;
 	fileCtxOverride?: FileContext | null;
+	taskIntentOverride?: FileTaskIntent;
 }
 
 interface PendingQuotedSelection {
@@ -56,6 +60,7 @@ export class ChatView extends ItemView {
 	private isStreaming = false;
 	private useFileContext = false;
 	private pinnedFileCtx: FileContext | null = null;
+	private lastActiveMarkdownLeaf: WorkspaceLeaf | null = null;
 	private abortController: AbortController | null = null;
 	private histories: {title: string; messages: ChatMessage[]}[] = [];
 	private currentHistoryIdx = -1;
@@ -111,7 +116,7 @@ export class ChatView extends ItemView {
 		const inputRow = container.createDiv({cls: 'llm-input-row'});
 		this.inputEl = inputRow.createEl('textarea', {
 			cls: 'llm-input',
-			attr: {placeholder: '输入消息，Ctrl+Enter 发送...', rows: '3'},
+			attr: {placeholder: '输入消息，Enter 发送，Shift+Enter 换行...', rows: '3'},
 		});
 		const btnCol = inputRow.createDiv({cls: 'llm-btn-col'});
 		this.sendBtn = btnCol.createEl('button', {cls: 'llm-send-btn', text: '发送'});
@@ -123,7 +128,7 @@ export class ChatView extends ItemView {
 		});
 		this.stopBtn.addEventListener('click', () => this.stopStreaming());
 		this.inputEl.addEventListener('keydown', (event) => {
-			if (event.key === 'Enter' && event.ctrlKey) {
+			if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
 				event.preventDefault();
 				void this.send();
 			}
@@ -134,22 +139,58 @@ export class ChatView extends ItemView {
 			text: '新建对话',
 		});
 		clearBtn.addEventListener('click', () => this.newConversation());
+
+		this.captureActiveMarkdownLeaf();
+		this.registerEvent(this.app.workspace.on('active-leaf-change', (leaf) => {
+			if (this.isMarkdownLeaf(leaf)) {
+				this.lastActiveMarkdownLeaf = leaf;
+			}
+			this.syncFileContextButton();
+		}));
+		this.registerEvent(this.app.workspace.on('file-open', () => {
+			this.captureActiveMarkdownLeaf();
+			this.syncFileContextButton();
+		}));
+		this.syncFileContextButton();
 	}
 
 	async onClose(): Promise<void> {}
 
 	private toggleFileContext(): void {
-		this.useFileContext = !this.useFileContext;
-		this.pinnedFileCtx = this.useFileContext ? this.getActiveFileContent() : null;
+		if (this.useFileContext) {
+			this.clearAttachedFileContext();
+			new Notice('已取消固定文件上下文');
+			return;
+		}
+
+		const currentFileCtx = this.getActiveFileContent();
+		if (!currentFileCtx) {
+			new Notice('没有可附加的当前文件');
+			this.syncFileContextButton();
+			return;
+		}
+
+		this.useFileContext = true;
+		this.pinnedFileCtx = currentFileCtx;
 		this.syncFileContextButton();
+		new Notice(`已固定文件上下文：${currentFileCtx.path.split('/').pop() ?? currentFileCtx.path}`);
 	}
 
 	private syncFileContextButton(): void {
+		if (!this.fileCtxBtn) {
+			return;
+		}
+
+		const autoFileCtx = this.plugin.settings.autoAttachCurrentFile ? this.getActiveFileContent() : null;
 		const label = this.useFileContext
-			? `📄 ${this.pinnedFileCtx?.path.split('/').pop() ?? '未知文件'}`
-			: '📄 附加当前文件';
+			? `📌 已固定：${this.pinnedFileCtx?.path.split('/').pop() ?? '未知文件'}`
+			: autoFileCtx
+				? `📄 自动附加：${autoFileCtx.path.split('/').pop() ?? '当前文件'}`
+				: this.plugin.settings.autoAttachCurrentFile
+					? '📄 自动附加当前文件'
+					: '📄 附加当前文件';
 		this.fileCtxBtn.textContent = label;
-		this.fileCtxBtn.toggleClass('llm-file-ctx-active', this.useFileContext);
+		this.fileCtxBtn.toggleClass('llm-file-ctx-active', this.useFileContext || !!autoFileCtx);
 	}
 
 	private clearAttachedFileContext(): void {
@@ -255,6 +296,15 @@ export class ChatView extends ItemView {
 		return compact.length > 140 ? `${compact.slice(0, 137)}...` : compact;
 	}
 
+	rememberMarkdownLeaf(leaf: WorkspaceLeaf | null): void {
+		if (!this.isMarkdownLeaf(leaf)) {
+			return;
+		}
+
+		this.lastActiveMarkdownLeaf = leaf;
+		this.syncFileContextButton();
+	}
+
 	async sendTextAsUser(
 		text: string,
 		onResult?: (result: string) => void,
@@ -275,7 +325,7 @@ export class ChatView extends ItemView {
 		const message = this.createUserMessage(text, options.displayText);
 		this.messages.push(message);
 		this.appendUserMessage(this.getMessageDisplayContent(message), msgIndex, !message.internal, !message.internal);
-		await this.requestAI(options.fileCtxOverride ?? undefined, onResult);
+		await this.requestAI(options.fileCtxOverride ?? undefined, onResult, options.taskIntentOverride);
 	}
 
 	private stopStreaming(): void {
@@ -294,7 +344,9 @@ export class ChatView extends ItemView {
 
 	private clearAllContext(): void {
 		this.resetConversationState({clearHistories: true, clearFileContext: true});
-		new Notice('已清空当前会话、历史记录和附加文件上下文');
+		new Notice(this.plugin.settings.autoAttachCurrentFile
+			? '已清空当前会话、历史记录，并恢复默认的当前文件自动附加'
+			: '已清空当前会话、历史记录和附加文件上下文');
 	}
 
 	private saveCurrentToHistory(): void {
@@ -345,14 +397,69 @@ export class ChatView extends ItemView {
 		this.scrollToBottom();
 	}
 
+	private isMarkdownLeaf(leaf: WorkspaceLeaf | null | undefined): leaf is WorkspaceLeaf {
+		const view = leaf?.view;
+		return !!(view instanceof MarkdownView && view.editor && view.file);
+	}
+
+	private getFileContextFromLeaf(leaf: WorkspaceLeaf | null | undefined): FileContext | null {
+		const view = leaf?.view;
+		if (!(view instanceof MarkdownView) || !view.editor || !view.file) {
+			return null;
+		}
+
+		return {path: view.file.path, content: view.editor.getValue()};
+	}
+
+	private captureActiveMarkdownLeaf(): void {
+		const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (!activeView) {
+			return;
+		}
+
+		const activeLeaf = this.app.workspace.getLeavesOfType('markdown').find((leaf) => leaf.view === activeView);
+		if (activeLeaf) {
+			this.lastActiveMarkdownLeaf = activeLeaf;
+		}
+	}
+
 	private getActiveFileContent(): FileContext | null {
+		this.captureActiveMarkdownLeaf();
+
+		const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (activeView?.editor && activeView.file) {
+			return {path: activeView.file.path, content: activeView.editor.getValue()};
+		}
+
+		const lastActiveFileCtx = this.getFileContextFromLeaf(this.lastActiveMarkdownLeaf);
+		if (lastActiveFileCtx) {
+			return lastActiveFileCtx;
+		}
+
 		const leaves = this.app.workspace.getLeavesOfType('markdown');
 		for (const leaf of leaves) {
-			const view = leaf.view as MarkdownView;
-			if (view?.editor && view.file) {
-				return {path: view.file.path, content: view.editor.getValue()};
+			const fileCtx = this.getFileContextFromLeaf(leaf);
+			if (fileCtx) {
+				return fileCtx;
 			}
 		}
+
+		return null;
+	}
+
+	private getEffectiveFileContext(fileCtxOverride?: FileContext): FileContext | null {
+		if (fileCtxOverride) {
+			return fileCtxOverride;
+		}
+
+		if (this.useFileContext) {
+			return this.pinnedFileCtx ?? this.getActiveFileContent();
+		}
+
+		if (this.plugin.settings.autoAttachCurrentFile) {
+			return this.getActiveFileContent();
+		}
+
 		return null;
 	}
 
@@ -431,15 +538,20 @@ export class ChatView extends ItemView {
 		await this.requestAI(fileCtxOverride);
 	}
 
-	private async requestAI(fileCtxOverride?: FileContext, onResult?: (result: string) => void): Promise<void> {
+	private async requestAI(
+		fileCtxOverride?: FileContext,
+		onResult?: (result: string) => void,
+		taskIntentOverride?: FileTaskIntent
+	): Promise<void> {
 		const settings = this.plugin.settings;
-		const fileCtx = fileCtxOverride ?? (this.useFileContext ? (this.pinnedFileCtx ?? this.getActiveFileContent()) : null);
+		const fileCtx = this.getEffectiveFileContext(fileCtxOverride);
+		this.syncFileContextButton();
 
 		const toSend: Message[] = [];
 		const latestUserMessage = [...this.messages]
 			.reverse()
 			.find((message) => message.role === 'user')?.content ?? '';
-		const taskIntent = fileCtx ? detectFileTaskIntent(latestUserMessage) : 'general';
+		const taskIntent = taskIntentOverride ?? (fileCtx ? detectFileTaskIntent(latestUserMessage) : 'general');
 		const systemPrompt = fileCtx
 			? buildFileContextSystemPrompt(settings.systemPrompt || '', fileCtx, taskIntent)
 			: (settings.systemPrompt || '').trim();
@@ -450,100 +562,51 @@ export class ChatView extends ItemView {
 
 		const aiEl = this.appendAIMessage();
 		const contentEl = aiEl.querySelector('.llm-message-content') as HTMLElement;
-		const previewCards = new Map<number, HTMLElement>();
-		let partialCard: HTMLElement | null = null;
 		let renderTimer: ReturnType<typeof setTimeout> | null = null;
+		let bestAppendPreview = '';
 
-		const setPreviewCardContext = (card: HTMLElement, title: string, suggestion = ''): void => {
-			const titleEl = card.querySelector('.llm-file-preview-title') as HTMLElement;
-			titleEl.textContent = title;
-			let metaEl = card.querySelector('.llm-file-preview-meta') as HTMLElement | null;
-			if (!suggestion.trim()) {
-				metaEl?.remove();
-				return;
-			}
-			if (!metaEl) {
-				metaEl = card.createDiv({cls: 'llm-file-preview-meta'});
-				const contentNode = card.querySelector('.llm-file-preview-content');
-				if (contentNode) {
-					card.insertBefore(metaEl, contentNode);
-				}
-			}
-			metaEl.textContent = `如何修改：${suggestion}`;
+		const clearStreamingPreviews = (): void => {
+			aiEl.querySelectorAll('.llm-file-preview.llm-section-partial, .llm-file-preview.llm-streaming-preview-card').forEach((el) => el.remove());
 		};
 
-		const getOrCreatePreviewCard = (index: number, desc: string, suggestion = ''): HTMLElement => {
-			const existing = previewCards.get(index);
-			if (existing) {
-				setPreviewCardContext(existing, `📝 修改 ${index + 1}：${desc}`, suggestion);
-				return existing;
-			}
-
-			const card = aiEl.createDiv({cls: 'llm-file-preview'});
-			card.createDiv({cls: 'llm-file-preview-title'});
-			card.createDiv({cls: 'llm-file-preview-content llm-selectable markdown-rendered'});
-			setPreviewCardContext(card, `📝 修改 ${index + 1}：${desc}`, suggestion);
-			previewCards.set(index, card);
-			return card;
-		};
-
-		const renderStreamingSections = (): void => {
-			if (!fileCtx) {
+		const updateBestAppendPreview = (markdown: string): void => {
+			if (taskIntent !== 'note-append') {
 				return;
 			}
 
-			extractSections(aiContent).forEach((section, index) => {
-				const card = getOrCreatePreviewCard(index, section.desc, section.suggestion);
-				const previewEl = card.querySelector('.llm-file-preview-content') as HTMLElement;
-				const preview = sanitizeMarkdownFragment(section.replacement, {
-					closeUnmatchedFences: false,
-					includeDiagnostics: false,
-				}).content;
-				this.renderMarkdownInto(previewEl, preview, false);
-			});
+			const candidate = markdown.trim();
+			if (candidate.length > bestAppendPreview.trim().length) {
+				bestAppendPreview = candidate;
+			}
 		};
 
 		const renderStreamingMessage = (): void => {
+			clearStreamingPreviews();
+			const fallbackText = taskIntent === 'note-polish-full' ? '正在整理全文...' : '正在生成内容...';
+
 			if (taskIntent === 'note-polish-full') {
 				const wholeNotePreview = extractWholeNoteStreamingPreview(aiContent);
-				if (wholeNotePreview) {
-					this.renderMarkdownInto(contentEl, wholeNotePreview, false);
-				} else {
-					contentEl.empty();
-					contentEl.createSpan({text: '正在整理全文...'});
-				}
-
-				partialCard?.remove();
-				partialCard = null;
+				this.renderStreamingPreview(contentEl, wholeNotePreview ?? '', fallbackText);
 				return;
 			}
 
-			const displayMarkdown = sanitizeMarkdownFragment(stripSectionBlocks(aiContent), {
-				closeUnmatchedFences: false,
-				includeDiagnostics: false,
-			}).content;
-			this.renderMarkdownInto(contentEl, displayMarkdown, false);
-
-			if (!fileCtx) {
+			let displayMarkdown = stripSectionBlocks(aiContent).trim();
+			if (taskIntent === 'note-append') {
+				displayMarkdown = this.stripContinuationPromptArtifacts(displayMarkdown);
+			}
+			if (displayMarkdown) {
+				updateBestAppendPreview(displayMarkdown);
+				this.renderStreamingPreview(contentEl, displayMarkdown, fallbackText);
 				return;
 			}
 
-			const partial = extractPartialSectionPreview(aiContent);
-			if (!partial) {
-				partialCard?.remove();
-				partialCard = null;
-				return;
+			const partial = fileCtx ? extractPartialSectionPreview(aiContent) : null;
+			let partialReplacement = partial?.replacement?.trim() ?? '';
+			if (taskIntent === 'note-append') {
+				partialReplacement = this.stripContinuationPromptArtifacts(partialReplacement);
 			}
-
-			if (!partialCard) {
-				partialCard = aiEl.createDiv({cls: 'llm-file-preview llm-section-partial'});
-				partialCard.createDiv({cls: 'llm-file-preview-title'});
-				partialCard.createDiv({cls: 'llm-file-preview-content llm-selectable markdown-rendered'});
-			}
-
-			setPreviewCardContext(partialCard, `📝 正在生成：${partial.desc}`, partial.suggestion);
-			const previewEl = partialCard.querySelector('.llm-file-preview-content') as HTMLElement;
-			this.renderMarkdownInto(previewEl, partial.replacement, false);
+			updateBestAppendPreview(partialReplacement);
+			this.renderStreamingPreview(contentEl, partialReplacement, fallbackText);
 		};
 
 		const finalizeResponse = (rawContent: string): void => {
@@ -552,7 +615,7 @@ export class ChatView extends ItemView {
 				renderTimer = null;
 			}
 
-			const response = this.normalizeAssistantResponse(rawContent, fileCtx, taskIntent, latestUserMessage);
+			const response = this.normalizeAssistantResponse(rawContent, fileCtx, taskIntent, latestUserMessage, bestAppendPreview);
 			this.populateAssistantMessage(aiEl, response);
 			this.messages.push({role: 'assistant', content: response.cleanedRaw});
 			if (onResult) {
@@ -570,10 +633,9 @@ export class ChatView extends ItemView {
 
 				renderTimer = setTimeout(() => {
 					renderTimer = null;
-					renderStreamingSections();
 					renderStreamingMessage();
 					this.autoScroll();
-				}, 80);
+				}, STREAM_RENDER_INTERVAL_MS);
 			};
 
 			await streamChat(
@@ -613,7 +675,8 @@ export class ChatView extends ItemView {
 		rawContent: string,
 		fileCtx: FileContext | null,
 		taskIntent: string,
-		requestPrompt = ''
+		requestPrompt = '',
+		streamedAppendPreview = ''
 	): SanitizedAssistantResponse {
 		if (taskIntent === 'note-polish-full' && fileCtx) {
 			const payload = tryParseWholeNoteOptimizationPayload(rawContent);
@@ -651,34 +714,9 @@ export class ChatView extends ItemView {
 		}
 
 		if (taskIntent === 'note-append') {
-			response = this.normalizeAppendResponse(response, requestPrompt);
+			response = this.normalizeAppendResponse(response, requestPrompt, fileCtx, streamedAppendPreview);
 		}
 
-		if (taskIntent === 'note-append' && fileCtx && response.sections.length === 0 && response.displayMarkdown.trim()) {
-			const insertRange = this.extractAppendInsertRange(requestPrompt);
-			if (insertRange) {
-				const synthesizedRaw = [
-					response.displayMarkdown,
-					'==SECTION_START==',
-					'说明：在指定位置继续补写当前笔记',
-					`行范围：${insertRange.start}-${insertRange.end}`,
-					'原文：',
-					'',
-					'替换为：',
-					response.displayMarkdown,
-					'==SECTION_END==',
-				].join('\n');
-
-				const normalized = sanitizeAssistantResponse(synthesizedRaw);
-				return {
-					...normalized,
-					issues: [
-						{severity: 'warning', message: '模型未按 section 契约返回，已回退为插入型修改块封装'},
-						...normalized.issues,
-					],
-				};
-			}
-		}
 
 		if (taskIntent !== 'note-polish-full' || !fileCtx || response.sections.length > 0 || !response.displayMarkdown.trim()) {
 			return response;
@@ -841,59 +879,232 @@ export class ChatView extends ItemView {
 
 	private normalizeAppendResponse(
 		response: SanitizedAssistantResponse,
-		requestPrompt: string
+		requestPrompt: string,
+		fileCtx: FileContext | null,
+		streamedAppendPreview = ''
 	): SanitizedAssistantResponse {
 		const selection = this.extractAppendSelection(requestPrompt);
 		if (!selection) {
 			return response;
 		}
 
-		let changed = false;
-		const displayMarkdown = this.stripRepeatedContinuationPrefix(response.displayMarkdown, selection);
-		if (displayMarkdown !== response.displayMarkdown) {
-			changed = true;
-		}
+		const insertRange = fileCtx ? this.extractAppendInsertRange(requestPrompt) : null;
+		const insertSectionCount = response.sections.filter((section) => !section.original.trim()).length;
 
-		const sections = response.sections.map((section) => {
-			if (section.original.trim()) {
-				return section;
+		type AppendCandidateKind = 'display' | 'stream-preview' | 'append-section' | 'section';
+		type AppendCandidate = {
+			kind: AppendCandidateKind;
+			content: string;
+			issues: MarkdownIssue[];
+			strippedPrefix: boolean;
+			strippedArtifacts: boolean;
+			score: number;
+		};
+
+		const cleanCandidate = (markdown: string): Omit<AppendCandidate, 'kind' | 'score'> => {
+			const issues: MarkdownIssue[] = [];
+			let next = this.stripContinuationPromptArtifacts(markdown);
+			const strippedArtifacts = next !== markdown;
+
+			const stripped = this.stripRepeatedContinuationPrefix(next, selection);
+			const strippedPrefix = stripped !== next;
+			next = stripped;
+
+			if (fileCtx && insertRange && next.trim()) {
+				const trimResult = this.trimAppendFollowingContext(next, insertRange.start, fileCtx);
+				next = trimResult.replacement;
+				issues.push(...trimResult.issues);
 			}
 
-			const replacement = this.stripRepeatedContinuationPrefix(section.replacement, selection);
-			if (replacement === section.replacement) {
-				return section;
+			return {
+				content: next.trim(),
+				issues,
+				strippedPrefix,
+				strippedArtifacts,
+			};
+		};
+
+		const scoreCandidate = (content: string, kind: AppendCandidateKind): number => {
+			const lines = content.split('\n').map((line) => line.trim()).filter(Boolean);
+			const headingLines = lines.filter((line) => /^#{1,6}\s+\S/.test(line)).length;
+			const listLines = lines.filter((line) => /^(?:[-+*]|\d+[.)])\s+\S/.test(line)).length;
+			const bodyLines = Math.max(lines.length - headingLines - listLines, 0);
+			const longBodyLines = lines.filter((line) => line.length >= 24 && !/^#{1,6}\s+\S/.test(line)).length;
+			const kindBonus = kind === 'append-section' ? 40 : kind === 'stream-preview' ? 30 : kind === 'display' ? 20 : 0;
+			return content.length + lines.length * 30 + bodyLines * 80 + longBodyLines * 40 + kindBonus;
+		};
+
+		const candidates: AppendCandidate[] = [];
+		const pushCandidate = (kind: AppendCandidateKind, markdown: string): void => {
+			const cleaned = cleanCandidate(markdown);
+			if (!cleaned.content) {
+				return;
 			}
 
-			changed = true;
-			return {...section, replacement};
-		});
+			candidates.push({
+				...cleaned,
+				kind,
+				score: scoreCandidate(cleaned.content, kind),
+			});
+		};
 
-		if (!changed) {
-			return response;
+		pushCandidate('stream-preview', streamedAppendPreview);
+		response.sections
+			.filter((section) => !section.original.trim())
+			.forEach((section) => pushCandidate('append-section', section.replacement));
+		pushCandidate('display', response.displayMarkdown);
+		response.sections
+			.filter((section) => section.original.trim())
+			.forEach((section) => pushCandidate('section', section.replacement));
+
+		const rankedCandidates = [...candidates].sort((left, right) => right.score - left.score);
+		const bestCandidate = rankedCandidates[0];
+		if (!bestCandidate) {
+			return {
+				cleanedRaw: '',
+				displayMarkdown: '',
+				sections: [],
+				issues: [
+					{severity: 'warning', message: '模型未返回可用的续写内容，请重试'},
+					...response.issues,
+				],
+			};
 		}
 
-		const rebuiltRaw = [
-			displayMarkdown,
-			...sections.map((section) => this.formatSanitizedSection(section)),
-		]
-			.filter((part) => part.trim().length > 0)
-			.join('\n\n');
+		const bestInsertSection = rankedCandidates.find((candidate) => candidate.kind === 'append-section');
+		const issues: MarkdownIssue[] = [];
+		if (bestCandidate.strippedPrefix) {
+			issues.push({severity: 'warning', message: '已移除与选中内容重复的续写前缀'});
+		}
+		if (bestCandidate.strippedArtifacts) {
+			issues.push({severity: 'warning', message: '已移除模型误回显的续写提示信息'});
+		}
+		issues.push(...bestCandidate.issues);
 
-		const normalized = sanitizeAssistantResponse(rebuiltRaw);
+		if (insertSectionCount > 1) {
+			issues.push({severity: 'warning', message: '模型返回了多个续写块，已只保留最完整的 1 个结果'});
+		}
+		if (bestCandidate.kind === 'section') {
+			issues.push({severity: 'warning', message: '模型返回了非插入型修改块，已提取其中更完整的新增正文作为续写结果'});
+		}
+		if (bestCandidate.kind === 'stream-preview') {
+			issues.push({severity: 'warning', message: '已优先采用流式阶段中更完整的续写正文来封装 section'});
+		}
+		if ((bestCandidate.kind === 'display' || bestCandidate.kind === 'stream-preview') && bestInsertSection && bestCandidate.score > bestInsertSection.score + 80) {
+			issues.push({severity: 'warning', message: '模型返回的续写结构块内容偏短，已改用更完整的正文结果'});
+		}
+
+		const content = bestCandidate.content;
+		const normalized = sanitizeMarkdownFragment(content);
 		return {
-			...normalized,
-			issues: [
-				{severity: 'warning', message: '已移除与选中内容重复的续写前缀'},
-				...normalized.issues,
-			],
+			cleanedRaw: normalized.content,
+			displayMarkdown: normalized.content,
+			sections: [],
+			issues: [...issues, ...normalized.issues],
 		};
 	}
+	private stripContinuationPromptArtifacts(markdown: string): string {
+		const keptLines: string[] = [];
+		let insideSelectionEcho = false;
+		let skipNextRangeValue = false;
 
+		for (const line of markdown.split('\n')) {
+			const trimmed = line.trim();
+
+			if (trimmed === '==CONTINUATION_SELECTION_START==') {
+				insideSelectionEcho = true;
+				continue;
+			}
+			if (trimmed === '==CONTINUATION_SELECTION_END==') {
+				insideSelectionEcho = false;
+				continue;
+			}
+			if (insideSelectionEcho) {
+				continue;
+			}
+
+			if (trimmed === '==CONTINUATION_INSERT_RANGE==' || trimmed === '==CONTINUATION_SELECTION_RANGE==') {
+				skipNextRangeValue = true;
+				continue;
+			}
+			if (skipNextRangeValue && /^\d+\s*-\s*\d+$/.test(trimmed)) {
+				skipNextRangeValue = false;
+				continue;
+			}
+			skipNextRangeValue = false;
+
+			if (!trimmed) {
+				keptLines.push(line);
+				continue;
+			}
+
+			if (/^(插入行范围|选中行范围|分析后的续写块范围)：\s*\d+\s*-\s*\d+\s*$/.test(trimmed)) {
+				continue;
+			}
+			if (/^分析出的块类型：/.test(trimmed)) {
+				continue;
+			}
+			if (/^(关键要求|模板|输出要求)：$/.test(trimmed)) {
+				continue;
+			}
+
+			keptLines.push(line);
+		}
+
+		return keptLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+	}
+
+	private trimAppendFollowingContext(
+		replacement: string,
+		insertLine: number,
+		fileCtx: FileContext
+	): {replacement: string; issues: MarkdownIssue[]} {
+		const issues: MarkdownIssue[] = [];
+		const isStructuralAnchor = (line: string): boolean => /^(#{1,6}\s+\S|(?:[-+*]|\d+[.)])\s+\S|>\s*\S|\|.+\||```|~~~)/.test(line);
+		const followingAnchors: string[] = [];
+		for (const line of fileCtx.content.split('\n').slice(Math.max(insertLine - 1, 0))) {
+			const trimmed = line.trim();
+			if (!trimmed || trimmed.length < 4 || followingAnchors.includes(trimmed) || !isStructuralAnchor(trimmed)) {
+				continue;
+			}
+			followingAnchors.push(trimmed);
+			if (followingAnchors.length >= 6) {
+				break;
+			}
+		}
+
+		let cutIndex = -1;
+		let matchedAnchor = '';
+		const leadingWhitespaceLength = replacement.length - replacement.trimStart().length;
+		const trimmedStart = replacement.slice(leadingWhitespaceLength);
+		for (const anchor of followingAnchors) {
+			let index = replacement.indexOf(`\n${anchor}`);
+			if (trimmedStart === anchor || trimmedStart.startsWith(`${anchor}\n`)) {
+				index = leadingWhitespaceLength;
+			}
+			if (index >= 0 && (cutIndex === -1 || index < cutIndex)) {
+				cutIndex = index;
+				matchedAnchor = anchor;
+			}
+		}
+
+		if (cutIndex >= 0) {
+			const preserved = replacement.slice(0, cutIndex).trimEnd();
+			const preservedLineCount = preserved.split('\n').filter((line) => line.trim()).length;
+			if (preserved.length >= 120 || preservedLineCount >= 4) {
+				issues.push({severity: 'warning', message: `已移除续写结果中误带出的后续内容：${matchedAnchor}`});
+				return {replacement: preserved, issues};
+			}
+		}
+
+		return {replacement, issues};
+	}
 	private extractAppendSelection(prompt: string): string | null {
-		const match = prompt.match(/(?:^|\n)选中内容（只用于理解上下文，不要原样重复）：\n([\s\S]*)$/);
+		const match = prompt.match(/==CONTINUATION_SELECTION_START==\n([\s\S]*?)\n==CONTINUATION_SELECTION_END==/);
 		const selection = (match?.[1] ?? '').trim();
 		return selection || null;
 	}
+
 
 	private stripRepeatedContinuationPrefix(markdown: string, selection: string): string {
 		const output = markdown.trim();
@@ -933,7 +1144,8 @@ export class ChatView extends ItemView {
 	}
 
 	private extractAppendInsertRange(prompt: string): {start: number; end: number} | null {
-		const match = prompt.match(/(?:^|\n)插入行范围：\s*(\d+)\s*-\s*(\d+)/);
+		const match = prompt.match(/==CONTINUATION_INSERT_RANGE==\n(\d+)\s*-\s*(\d+)/)
+			?? prompt.match(/(?:^|\n)插入行范围：\s*(\d+)\s*-\s*(\d+)/);
 		if (!match) {
 			return null;
 		}
@@ -947,13 +1159,17 @@ export class ChatView extends ItemView {
 		return {start, end};
 	}
 
+
 	private populateAssistantMessage(aiEl: HTMLElement, response: SanitizedAssistantResponse): void {
 		this.clearAssistantDecorations(aiEl);
 		const contentEl = aiEl.querySelector('.llm-message-content') as HTMLElement;
 		const copyBtn = aiEl.querySelector('.llm-action-copy') as HTMLButtonElement;
+		const copyText = response.displayMarkdown.trim()
+			|| (response.sections.length === 1 ? response.sections[0]?.replacement?.trim() ?? '' : '')
+			|| response.cleanedRaw;
 
 		this.renderMarkdownInto(contentEl, response.displayMarkdown);
-		copyBtn.onclick = () => this.copyMarkdown(response.displayMarkdown);
+		copyBtn.onclick = () => this.copyMarkdown(copyText);
 		this.renderIssues(aiEl, response.issues);
 		this.renderSectionCards(aiEl, response.sections);
 	}
@@ -1051,9 +1267,10 @@ export class ChatView extends ItemView {
 		const editor = view.editor;
 		const current = editor.getValue();
 		const fileLines = current.split('\n');
+		const originalLines = original.split('\n');
 		const cleanedReplacement = sanitizeMarkdownFragment(replacement).content;
 		const hasExplicitRange = Number.isFinite(lineStart) && Number.isFinite(lineEnd) && !!lineStart && !!lineEnd && lineEnd >= lineStart;
-		const requiresExactTargetMatch = hasExplicitRange && original.trim() !== '';
+		const hasOriginalText = original.trim() !== '';
 
 		const scrollToLine = (line: number) => {
 			editor.setCursor({line, ch: 0});
@@ -1081,72 +1298,144 @@ export class ChatView extends ItemView {
 			};
 		};
 
-		if (hasExplicitRange) {
-			const canApplyByLine = lineEnd <= fileLines.length || (isPureInsert && lineStart <= fileLines.length + 1);
-			if (canApplyByLine) {
-				const startIdx = Math.min(lineStart - 1, fileLines.length);
-				const replaceCount = isPureInsert ? 0 : lineEnd - lineStart + 1;
-				const currentSlice = isPureInsert ? '' : fileLines.slice(startIdx, startIdx + replaceCount).join('\n').trimEnd();
-				const originalMatchesRange = isPureInsert || !original.trim() || currentSlice === original.trimEnd();
-				if (originalMatchesRange) {
-					const replacementLines = cleanedReplacement === '' ? [] : cleanedReplacement.split('\n');
-					fileLines.splice(startIdx, replaceCount, ...replacementLines);
-					const resolved = resolveAppliedLines(fileLines, startIdx);
-					return commitLines(resolved.lines, resolved.focusLine, isPureInsert ? '已插入新内容' : '已在原位置应用修改');
+		const getRangeStartIndex = () => Math.min(Math.max((lineStart ?? 1) - 1, 0), fileLines.length);
+		const getRangeReplaceCount = () => isPureInsert ? 0 : Math.max((lineEnd ?? 0) - (lineStart ?? 0) + 1, 0);
+		const applyAtRange = (startIdx: number, replaceCount: number, noticeText: string): boolean => {
+			const nextLines = [...fileLines];
+			const replacementLines = cleanedReplacement === '' ? [] : cleanedReplacement.split('\n');
+			nextLines.splice(startIdx, replaceCount, ...replacementLines);
+			const resolved = resolveAppliedLines(nextLines, startIdx);
+			return commitLines(resolved.lines, resolved.focusLine, noticeText);
+		};
+		const findExactTextOffsets = (source: string, target: string): number[] => {
+			if (!target) {
+				return [];
+			}
+
+			const offsets: number[] = [];
+			let searchFrom = 0;
+			while (searchFrom <= source.length) {
+				const index = source.indexOf(target, searchFrom);
+				if (index < 0) {
+					break;
 				}
+
+				offsets.push(index);
+				searchFrom = index + Math.max(target.length, 1);
+			}
+
+			return offsets;
+		};
+		const lineIndexFromOffset = (source: string, offset: number): number => source.slice(0, offset).split('\n').length - 1;
+		const findNearestExactMatchLine = (): number | null => {
+			if (!hasOriginalText) {
+				return null;
+			}
+
+			const offsets = findExactTextOffsets(current, original);
+			if (offsets.length === 0) {
+				return null;
+			}
+
+			if (!hasExplicitRange) {
+				return lineIndexFromOffset(current, offsets[0] ?? 0);
+			}
+
+			const expectedLine = Math.max((lineStart ?? 1) - 1, 0);
+			let bestLine = lineIndexFromOffset(current, offsets[0] ?? 0);
+			let bestDistance = Math.abs(bestLine - expectedLine);
+			for (const offset of offsets.slice(1)) {
+				const candidateLine = lineIndexFromOffset(current, offset);
+				const distance = Math.abs(candidateLine - expectedLine);
+				if (distance < bestDistance) {
+					bestLine = candidateLine;
+					bestDistance = distance;
+				}
+			}
+
+			return bestLine;
+		};
+		const findApproximateMatchIndex = (): number | null => {
+			if (!hasOriginalText) {
+				return null;
+			}
+
+			const sampleLines = originalLines
+				.map((line, index) => ({index, text: line.trim()}))
+				.filter((line) => line.text.length > 0);
+			if (sampleLines.length === 0) {
+				return null;
+			}
+
+			const expectedLine = Math.max((lineStart ?? 1) - 1, 0);
+			let bestIndex = -1;
+			let bestScore = 0;
+			for (let index = 0; index < fileLines.length; index++) {
+				let score = 0;
+				for (const sample of sampleLines) {
+					const candidate = (fileLines[index + sample.index] ?? '').trim();
+					if (!candidate) {
+						continue;
+					}
+
+					if (candidate === sample.text) {
+						score += 3;
+						continue;
+					}
+
+					if (sample.text.length >= 6 && candidate.length >= 6 && (candidate.includes(sample.text) || sample.text.includes(candidate))) {
+						score += 1;
+					}
+				}
+
+				if (hasExplicitRange) {
+					const distance = Math.abs(index - expectedLine);
+					score += Math.max(0, 2 - distance * 0.15);
+				}
+
+				if (score > bestScore) {
+					bestScore = score;
+					bestIndex = index;
+				}
+			}
+
+			const minimumScore = hasExplicitRange ? 2 : 3;
+			return bestScore >= minimumScore ? bestIndex : null;
+		};
+
+		if (hasExplicitRange) {
+			const startIdx = getRangeStartIndex();
+			const replaceCount = getRangeReplaceCount();
+			const currentSlice = isPureInsert ? '' : fileLines.slice(startIdx, startIdx + replaceCount).join('\n').trimEnd();
+			const originalMatchesRange = isPureInsert || !hasOriginalText || currentSlice === original.trimEnd();
+			if (originalMatchesRange) {
+				return applyAtRange(startIdx, replaceCount, isPureInsert ? '已插入新内容' : '已在原位置应用修改');
 			}
 		}
 
-		if (requiresExactTargetMatch) {
-			const firstExactIndex = current.indexOf(original);
-			const lastExactIndex = current.lastIndexOf(original);
-			if (firstExactIndex >= 0 && firstExactIndex === lastExactIndex) {
-				const linesBefore = current.slice(0, firstExactIndex).split('\n').length - 1;
-				const nextText = current.replace(original, cleanedReplacement);
-				const nextLines = nextText ? nextText.split('\n') : [];
-				const resolved = resolveAppliedLines(nextLines, linesBefore);
-				return commitLines(resolved.lines, resolved.focusLine, '原位置已变化，已按精确原文匹配应用修改');
-			}
+		const exactMatchLine = findNearestExactMatchLine();
+		if (exactMatchLine !== null) {
+			return applyAtRange(exactMatchLine, originalLines.length, hasExplicitRange ? '原位置已变化，已按最接近的原文位置应用修改' : '已在原位置应用修改');
+		}
 
-			new Notice('引用范围对应原文已变化，已停止自动应用，请重新生成这段修改');
+		const approximateMatchIndex = findApproximateMatchIndex();
+		if (approximateMatchIndex !== null) {
+			return applyAtRange(approximateMatchIndex, originalLines.length, hasExplicitRange ? '原文已变化，已按最接近位置应用修改' : '已在近似位置应用修改');
+		}
+
+		if (hasExplicitRange) {
+			return applyAtRange(getRangeStartIndex(), getRangeReplaceCount(), isPureInsert ? '已按引用位置插入新内容' : '原文已变化，已按引用范围应用修改');
+		}
+
+		if (!cleanedReplacement) {
+			new Notice('未找到匹配位置，当前文件未变更');
 			return false;
 		}
 
-		if (original && current.includes(original)) {
-			const startIndex = current.indexOf(original);
-			const linesBefore = current.slice(0, startIndex).split('\n').length - 1;
-			const nextText = current.replace(original, cleanedReplacement);
-			const nextLines = nextText ? nextText.split('\n') : [];
-			const resolved = resolveAppliedLines(nextLines, linesBefore);
-			return commitLines(resolved.lines, resolved.focusLine, '已在原位置应用修改');
-		}
-
-		const originalLines = original.split('\n');
-		const anchorLines = originalLines.filter((line) => line.trim()).slice(0, 3);
-		let bestIndex = -1;
-		let bestScore = 0;
-		for (let index = 0; index < fileLines.length; index++) {
-			let score = 0;
-			for (let anchorIndex = 0; anchorIndex < anchorLines.length; anchorIndex++) {
-				if ((fileLines[index + anchorIndex] ?? '').trim() === (anchorLines[anchorIndex] ?? '').trim()) {
-					score += 1;
-				}
-			}
-			if (score > bestScore) {
-				bestScore = score;
-				bestIndex = index;
-			}
-		}
-
-		if (bestIndex >= 0 && bestScore > 0) {
-			const replacementLines = cleanedReplacement === '' ? [] : cleanedReplacement.split('\n');
-			fileLines.splice(bestIndex, originalLines.length, ...replacementLines);
-			const resolved = resolveAppliedLines(fileLines, bestIndex);
-			return commitLines(resolved.lines, resolved.focusLine, '已在近似位置应用修改');
-		}
-
 		const appendLine = fileLines.length;
-		editor.setValue(`${current.trimEnd()}\n\n${cleanedReplacement}`.trim());
+		editor.setValue(`${current.trimEnd()}
+
+${cleanedReplacement}`.trim());
 		scrollToLine(Math.max(appendLine - 1, 0));
 		new Notice('未找到匹配位置，已追加到文件末尾');
 		return true;
@@ -1160,6 +1449,29 @@ export class ChatView extends ItemView {
 		}
 	}
 
+	private renderStreamingPreview(container: HTMLElement, markdown: string, fallbackText: string): void {
+		const previewMarkdown = this.buildStreamingPreviewText(markdown, fallbackText);
+		if (container.dataset.streamingPreview === previewMarkdown) {
+			return;
+		}
+
+		container.dataset.streamingPreview = previewMarkdown;
+		this.renderMarkdownInto(container, previewMarkdown, false);
+		container.addClass('llm-streaming-preview');
+	}
+
+	private buildStreamingPreviewText(markdown: string, fallbackText: string): string {
+		const trimmed = markdown.trim();
+		if (!trimmed) {
+			return fallbackText;
+		}
+
+		if (trimmed.length <= STREAM_PREVIEW_CHAR_LIMIT) {
+			return trimmed;
+		}
+
+		return `> ...（内容较长，流式预览仅显示最近 ${STREAM_PREVIEW_CHAR_LIMIT} 个字符）\n\n${trimmed.slice(-STREAM_PREVIEW_CHAR_LIMIT)}`;
+	}
 	private addCodeCopyButtons(contentEl: HTMLElement): void {
 		contentEl.querySelectorAll('pre').forEach((preEl) => {
 			if (preEl.querySelector('.llm-code-copy')) {
@@ -1262,7 +1574,7 @@ export class ChatView extends ItemView {
 		confirmBtn.onclick = confirm;
 		cancelBtn.onclick = cancel;
 		editArea.addEventListener('keydown', (event) => {
-			if (event.key === 'Enter' && event.ctrlKey) {
+			if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
 				event.preventDefault();
 				confirm();
 			}
