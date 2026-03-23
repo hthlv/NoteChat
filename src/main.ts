@@ -1,6 +1,6 @@
-import {Editor, MarkdownView, Notice, Plugin, WorkspaceLeaf} from 'obsidian';
+import {Editor, EditorPosition, MarkdownView, Notice, Plugin, WorkspaceLeaf} from 'obsidian';
 import {ChatView, VIEW_TYPE_CHAT} from './chat-view';
-import {buildInlineContinuationPrompt, buildSelectionContinuationPrompt, type FileContext, type FileTaskIntent} from './prompt-builder';
+import {buildInlineContinuationPrompt, buildSelectionContinuationPrompt, buildSelectionTargetedEditPrompt, type FileContext, type FileTaskIntent} from './prompt-builder';
 import {DEFAULT_SETTINGS, LLMPluginSettings, LLMSettingTab} from './settings';
 
 export default class LLMPlugin extends Plugin {
@@ -52,6 +52,14 @@ export default class LLMPlugin extends Plugin {
 		});
 
 		this.addCommand({
+			id: 'llm-polish-selection',
+			name: 'LLM 一键润色选中内容',
+			editorCallback: (editor: Editor) => {
+				void this.polishSelection(editor);
+			},
+		});
+
+		this.addCommand({
 			id: 'llm-inline-complete',
 			name: 'LLM 内联续写',
 			editorCallback: async (editor: Editor) => {
@@ -85,6 +93,14 @@ export default class LLMPlugin extends Plugin {
 						.setIcon('message-square')
 						.onClick(() => {
 							void this.quoteSelectionInChat(selection, editor);
+						});
+				});
+
+				menu.addItem((item) => {
+					item.setTitle('LLM 一键润色选中内容')
+						.setIcon('highlighter')
+						.onClick(() => {
+							void this.polishSelection(editor);
 						});
 				});
 
@@ -132,9 +148,24 @@ export default class LLMPlugin extends Plugin {
 		].join('\n');
 	}
 
+	private buildSelectionPolishDisplay(selection: string): string {
+		return [
+			'LLM 一键润色选中内容',
+			'',
+			'选中内容：',
+			'',
+			selection,
+		].join('\n');
+	}
+
 	private async runPromptInChat(
 		text: string,
-		options: {displayText?: string; fileCtxOverride?: FileContext | null; onResult?: (result: string) => void; taskIntentOverride?: FileTaskIntent} = {}
+		options: {
+			displayText?: string;
+			fileCtxOverride?: FileContext | null;
+			onResult?: (result: string) => void;
+			taskIntentOverride?: FileTaskIntent;
+		} = {}
 	): Promise<void> {
 		await this.activateChatView();
 		const leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE_CHAT)[0];
@@ -148,6 +179,61 @@ export default class LLMPlugin extends Plugin {
 			fileCtxOverride: options.fileCtxOverride,
 			taskIntentOverride: options.taskIntentOverride,
 		});
+	}
+
+	private async polishSelection(editor: Editor): Promise<void> {
+		const selectionInfo = this.getEditorSelectionInfo(editor);
+		if (!selectionInfo) {
+			return;
+		}
+
+		if (!this.settings.apiKey) {
+			new Notice('请先在插件设置中填写 API Key');
+			return;
+		}
+
+		const {selection, fileCtx, selectionStart, selectionEnd} = selectionInfo;
+		const prompt = buildSelectionTargetedEditPrompt(
+			'请润色并优化这段选中内容，保持原意和原有 Markdown 结构，重点修正病句、语气生硬、表达重复和格式细节问题。',
+			selection,
+			{
+				filePath: fileCtx.path,
+				startLine: selectionStart.line + 1,
+				endLine: selectionEnd.line + 1,
+			}
+		);
+
+		await this.runPromptInChat(prompt, {
+			displayText: this.buildSelectionPolishDisplay(selection),
+			fileCtxOverride: fileCtx,
+			taskIntentOverride: 'note-polish',
+		});
+	}
+
+	private getEditorSelectionInfo(editor: Editor): {
+		selection: string;
+		fileCtx: FileContext;
+		selectionStart: EditorPosition;
+		selectionEnd: EditorPosition;
+	} | null {
+		const selection = editor.getSelection();
+		if (!selection) {
+			new Notice('请先选中文本');
+			return null;
+		}
+
+		const fileCtx = this.getEditorFileContext(editor);
+		if (!fileCtx) {
+			new Notice('无法获取当前文件上下文');
+			return null;
+		}
+
+		return {
+			selection,
+			fileCtx,
+			selectionStart: editor.getCursor('from'),
+			selectionEnd: editor.getCursor('to'),
+		};
 	}
 
 	private getEditorFileContext(editor: Editor): FileContext | null {

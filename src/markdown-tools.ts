@@ -258,7 +258,12 @@ export function sanitizeMarkdownFragment(
 
 export function sanitizeAssistantResponse(raw: string): SanitizedAssistantResponse {
 	const normalizedRaw = normalizeText(raw);
-	const displayResult = sanitizeMarkdownFragment(stripSectionBlocks(normalizedRaw));
+	const strippedDisplay = stripSectionBlocks(normalizedRaw);
+	const partialPreview = extractPartialSectionPreview(normalizedRaw);
+	const displaySource = strippedDisplay.trim()
+		? strippedDisplay
+		: (partialPreview?.replacement.trim() ? partialPreview.replacement : strippedDisplay);
+	const displayResult = sanitizeMarkdownFragment(displaySource);
 
 	const sections = extractSections(normalizedRaw).map<SanitizedSection>((section, index) => {
 		const replacementResult = sanitizeMarkdownFragment(section.replacement);

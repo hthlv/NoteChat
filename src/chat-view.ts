@@ -46,6 +46,14 @@ interface TargetedEditScope {
 	original: string;
 }
 
+interface RenderAssistantMessageOptions {
+	targetFilePath?: string;
+}
+
+interface RenderSectionCardOptions {
+	targetFilePath?: string;
+}
+
 export class ChatView extends ItemView {
 	private plugin: LLMPlugin;
 	private messages: ChatMessage[] = [];
@@ -616,7 +624,9 @@ export class ChatView extends ItemView {
 			}
 
 			const response = this.normalizeAssistantResponse(rawContent, fileCtx, taskIntent, latestUserMessage, bestAppendPreview);
-			this.populateAssistantMessage(aiEl, response);
+			this.populateAssistantMessage(aiEl, response, {
+				targetFilePath: fileCtx?.path,
+			});
 			this.messages.push({role: 'assistant', content: response.cleanedRaw});
 			if (onResult) {
 				onResult(response.displayMarkdown);
@@ -710,7 +720,7 @@ export class ChatView extends ItemView {
 		let response = sanitizeAssistantResponse(rawContent);
 		const targetedScope = fileCtx ? this.extractTargetedEditScope(requestPrompt) : null;
 		if (targetedScope) {
-			response = this.normalizeTargetedEditResponse(response, targetedScope, fileCtx);
+			response = this.normalizeTargetedEditResponse(response, targetedScope, fileCtx, rawContent);
 		}
 
 		if (taskIntent === 'note-append') {
@@ -765,15 +775,17 @@ export class ChatView extends ItemView {
 	private normalizeTargetedEditResponse(
 		response: SanitizedAssistantResponse,
 		scope: TargetedEditScope,
-		fileCtx: FileContext | null
+		fileCtx: FileContext | null,
+		rawContent = ''
 	): SanitizedAssistantResponse {
 		const issues: MarkdownIssue[] = [];
 		const primarySection = response.sections[0];
+		const partialSection = rawContent ? extractPartialSectionPreview(rawContent) : null;
 		if (response.sections.length > 1) {
 			issues.push({severity: 'warning', message: '引用修改只保留第 1 个 section，已忽略其余修改块'});
 		}
 
-		const replacementSource = (primarySection?.replacement || response.displayMarkdown).trim();
+		const replacementSource = (primarySection?.replacement || response.displayMarkdown || partialSection?.replacement || '').trim();
 		if (!replacementSource) {
 			return response;
 		}
@@ -781,14 +793,16 @@ export class ChatView extends ItemView {
 		const replacementResult = this.normalizeTargetedReplacement(replacementSource, scope, fileCtx);
 		issues.push(...replacementResult.issues);
 
-		if (!primarySection) {
+		if (!primarySection && partialSection?.replacement.trim()) {
+			issues.unshift({severity: 'warning', message: '模型返回的修改段未完整闭合，已提取可用替换内容恢复为可应用结果'});
+		} else if (!primarySection) {
 			issues.unshift({severity: 'warning', message: '模型未按 section 契约返回，已按引用范围封装为定向替换块'});
 		} else if (primarySection.lineStart !== scope.lineStart || primarySection.lineEnd !== scope.lineEnd || primarySection.original.trimEnd() !== scope.original.trimEnd()) {
 			issues.unshift({severity: 'warning', message: '已将 section 的原文和行范围对齐到当前引用内容'});
 		}
 
-		const issueText = primarySection?.issue || primarySection?.desc || '引用内容需要按要求修改';
-		const suggestionText = primarySection?.suggestion || '根据修改要求重写引用范围内的内容';
+		const issueText = primarySection?.issue || primarySection?.desc || partialSection?.desc || '引用内容需要按要求修改';
+		const suggestionText = primarySection?.suggestion || partialSection?.suggestion || '根据修改要求重写引用范围内的内容';
 		const synthesizedRaw = [
 			replacementResult.replacement,
 			'==SECTION_START==',
@@ -1159,19 +1173,49 @@ export class ChatView extends ItemView {
 		return {start, end};
 	}
 
+	private getPreferredMarkdownView(targetFilePath?: string): MarkdownView | null {
+		const matchesTarget = (view: MarkdownView | null | undefined): view is MarkdownView => {
+			return !!(view?.editor && view.file && (!targetFilePath || view.file.path === targetFilePath));
+		};
 
-	private populateAssistantMessage(aiEl: HTMLElement, response: SanitizedAssistantResponse): void {
+		const lastView = this.lastActiveMarkdownLeaf?.view;
+		if (lastView instanceof MarkdownView && matchesTarget(lastView)) {
+			return lastView;
+		}
+
+		const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (matchesTarget(activeView)) {
+			return activeView;
+		}
+
+		for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+			const view = leaf.view;
+			if (view instanceof MarkdownView && matchesTarget(view)) {
+				return view;
+			}
+		}
+
+		return null;
+	}
+
+
+	private populateAssistantMessage(
+		aiEl: HTMLElement,
+		response: SanitizedAssistantResponse,
+		options: RenderAssistantMessageOptions = {}
+	): void {
 		this.clearAssistantDecorations(aiEl);
 		const contentEl = aiEl.querySelector('.llm-message-content') as HTMLElement;
 		const copyBtn = aiEl.querySelector('.llm-action-copy') as HTMLButtonElement;
 		const copyText = response.displayMarkdown.trim()
 			|| (response.sections.length === 1 ? response.sections[0]?.replacement?.trim() ?? '' : '')
 			|| response.cleanedRaw;
-
 		this.renderMarkdownInto(contentEl, response.displayMarkdown);
 		copyBtn.onclick = () => this.copyMarkdown(copyText);
 		this.renderIssues(aiEl, response.issues);
-		this.renderSectionCards(aiEl, response.sections);
+		this.renderSectionCards(aiEl, response.sections, {
+			targetFilePath: options.targetFilePath,
+		});
 	}
 
 	private clearAssistantDecorations(aiEl: HTMLElement): void {
@@ -1200,7 +1244,11 @@ export class ChatView extends ItemView {
 		actionRow.createSpan({text: label, cls: 'llm-applied-label'});
 	}
 
-	private renderSectionCards(aiEl: HTMLElement, sections: SanitizedSection[]): void {
+	private renderSectionCards(
+		aiEl: HTMLElement,
+		sections: SanitizedSection[],
+		options: RenderSectionCardOptions = {}
+	): void {
 		const sectionActionRows: HTMLElement[] = [];
 		let applyAllRow: HTMLElement | null = null;
 		const syncApplyAllRow = () => {
@@ -1225,7 +1273,7 @@ export class ChatView extends ItemView {
 			const actionRow = card.createDiv({cls: 'llm-preview-actions'});
 			sectionActionRows.push(actionRow);
 			actionRow.createEl('button', {cls: 'llm-action-btn llm-action-confirm', text: '✓ 应用此段'}).onclick = () => {
-				if (!this.applySectionToFile(section.original, section.replacement, section.lineStart, section.lineEnd)) {
+				if (!this.applySectionToFile(section.original, section.replacement, section.lineStart, section.lineEnd, options.targetFilePath)) {
 					return;
 				}
 
@@ -1246,24 +1294,32 @@ export class ChatView extends ItemView {
 					return;
 				}
 
-				if (this.applySectionToFile(section.original, section.replacement, section.lineStart, section.lineEnd)) {
+				if (this.applySectionToFile(section.original, section.replacement, section.lineStart, section.lineEnd, options.targetFilePath)) {
 					this.markPreviewActionApplied(actionRow, '✓ 已应用');
 				}
 			});
 
 			syncApplyAllRow();
 		};
+
+		syncApplyAllRow();
 	}
 
-	private applySectionToFile(original: string, replacement: string, lineStart?: number, lineEnd?: number): boolean {
-		const leaves = this.app.workspace.getLeavesOfType('markdown');
-		const mdLeaf = leaves.find((leaf) => (leaf.view as MarkdownView)?.editor);
-		if (!mdLeaf) {
-			new Notice('没有打开的笔记文件');
+	private applySectionToFile(
+		original: string,
+		replacement: string,
+		lineStart?: number,
+		lineEnd?: number,
+		targetFilePath?: string
+	): boolean {
+		const view = this.getPreferredMarkdownView(targetFilePath);
+		if (!view) {
+			new Notice(targetFilePath
+				? `没有打开目标笔记：${targetFilePath.split('/').pop() ?? targetFilePath}`
+				: '没有打开的笔记文件');
 			return false;
 		}
 
-		const view = mdLeaf.view as MarkdownView;
 		const editor = view.editor;
 		const current = editor.getValue();
 		const fileLines = current.split('\n');
