@@ -1,0 +1,11 @@
+{
+	"id": "notechat",
+	"name": "NoteChat",
+	"version": "0.0.1",
+	"minAppVersion": "0.15.0",
+	"description": "An AI note assistant for Obsidian with chat, file context, quoted selections, inline continuation, and OpenAI-compatible APIs.",
+	"author": "Obsidian",
+	"authorUrl": "https://obsidian.md",
+	"fundingUrl": "https://obsidian.md/pricing",
+	"isDesktopOnly": false
+}
